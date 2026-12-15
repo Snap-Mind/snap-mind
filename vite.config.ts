@@ -22,9 +22,18 @@ export default defineConfig({
         main: path.resolve(__dirname, 'index.html'),
       },
       output: {
-        manualChunks: {
-          'react-vendor': ['react', 'react-dom', 'react-router'],
-          'ui-vendor': ['@heroui/react', '@heroui/use-theme'],
+        manualChunks: (id) => {
+          if (
+            id.includes('/node_modules/@heroui/react/') ||
+            id.includes('/node_modules/@heroui/use-theme/')
+          )
+            return 'ui-vendor';
+          if (
+            id.includes('/node_modules/react/') ||
+            id.includes('/node_modules/react-dom/') ||
+            id.includes('/node_modules/react-router/')
+          )
+            return 'react-vendor';
         },
       },
     },

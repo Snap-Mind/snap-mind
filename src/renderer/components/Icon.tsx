@@ -15,6 +15,7 @@ import {
   LuSquare,
   LuCircleCheckBig,
   LuCircleX,
+  LuChevronRight,
   LuCopy,
   LuCog,
   LuFlame,
@@ -38,6 +39,7 @@ import {
   LuTag,
   LuUser,
   LuSave,
+  LuWorkflow,
 } from 'react-icons/lu';
 import { MdOutlineCleaningServices } from 'react-icons/md';
 
@@ -71,6 +73,7 @@ type IconType =
   | 'plus'
   | 'scale'
   | 'square'
+  | 'chevron-right'
   | 'circle-check-big'
   | 'circle-x'
   | 'openai'
@@ -96,7 +99,8 @@ type IconType =
   | 'loader'
   | 'save'
   | 'tag'
-  | 'user';
+  | 'user'
+  | 'workflow';
 
 interface IconProps {
   className?: string;
@@ -145,6 +149,8 @@ function Icon({
         return <LuPlus className={svgClassName} color={color} size={size} />;
       case 'square':
         return <LuSquare className={svgClassName} color={color} size={size} />;
+      case 'chevron-right':
+        return <LuChevronRight className={svgClassName} color={color} size={size} />;
       case 'circle-check-big':
         return <LuCircleCheckBig className={svgClassName} color={color} size={size} />;
       case 'circle-x':
@@ -213,6 +219,8 @@ function Icon({
         return <LuTag className={svgClassName} color={color} size={size} />;
       case 'user':
         return <LuUser className={svgClassName} color={color} size={size} />;
+      case 'workflow':
+        return <LuWorkflow className={svgClassName} color={color} size={size} />;
       default:
         return null;
     }

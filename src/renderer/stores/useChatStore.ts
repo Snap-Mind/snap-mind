@@ -5,6 +5,9 @@ import { useAgentsStore } from './useAgentsStore';
 import { useProvidersStore } from './useProvidersStore';
 import { resolveAgent, agentErrorMessage, findBuiltinAgentId } from '@/services/agent-resolver';
 import type { AgentResolution } from '@/services/agent-resolver';
+import { applyAiEvent, settleRunningParts } from './apply-ai-event';
+import type { AiStreamEvent } from './apply-ai-event';
+import loggerService from '@/services/logger-service';
 
 export interface ImageAttachment {
   data: string;
@@ -15,7 +18,7 @@ export interface ImageAttachment {
 type StreamEnd = { kind: 'stop' } | { kind: 'aborted' } | { kind: 'error'; message: string };
 
 interface ChatInternalState {
-  streamId: string | null;
+  runId: string | null;
 }
 
 export interface ChatStoreState extends ChatInternalState {
@@ -27,6 +30,7 @@ export interface ChatStoreState extends ChatInternalState {
   reasoningEnabled: boolean;
   webSearchEnabled: boolean;
   activeAgentId: number | null;
+  loopEnabled: boolean;
 
   setInput(v: string): void;
   addImages(files: File[]): Promise<void>;
@@ -36,6 +40,7 @@ export interface ChatStoreState extends ChatInternalState {
   setReasoning(v: boolean): void;
   setWebSearch(v: boolean): void;
   setActiveAgent(id: number | null): void;
+  setLoopEnabled(v: boolean): void;
 
   send(): Promise<void>;
   abort(): void;
@@ -46,8 +51,10 @@ export interface ChatStoreState extends ChatInternalState {
 type ChatSet = StoreApi<ChatStoreState>['setState'];
 
 let aiListenersBound = false;
-let currentStreamId: string | null = null;
-let reasoningOpen = false;
+let currentRunId: string | null = null;
+// Bumped by every new request (and by resetWithSeed); a continuation whose sequence number is
+// no longer current belongs to a superseded run and must not touch the store.
+let requestSeq = 0;
 const streamWaiters = new Map<string, (end: StreamEnd) => void>();
 
 function isImageFile(file: File): boolean {
@@ -81,17 +88,6 @@ function pushErrorMessage(set: ChatSet, message: string) {
   }));
 }
 
-function appendTokenToLastAssistant(set: ChatSet, token: string) {
-  set((cur) => {
-    const msgs = [...cur.messages];
-    const last = msgs.length - 1;
-    if (last >= 0 && msgs[last].role === 'assistant') {
-      msgs[last] = { ...msgs[last], content: (msgs[last].content as string) + token };
-    }
-    return { messages: msgs };
-  });
-}
-
 function attachSourcesToLastAssistant(set: ChatSet, sources: ChatSource[]) {
   set((cur) => {
     const msgs = [...cur.messages];
@@ -103,17 +99,17 @@ function attachSourcesToLastAssistant(set: ChatSet, sources: ChatSource[]) {
   });
 }
 
-function finishStreamWaiter(streamId: string, end: StreamEnd) {
-  const resolve = streamWaiters.get(streamId);
+function finishStreamWaiter(runId: string, end: StreamEnd) {
+  const resolve = streamWaiters.get(runId);
   if (resolve) {
-    streamWaiters.delete(streamId);
+    streamWaiters.delete(runId);
     resolve(end);
   }
 }
 
-function waitForStreamEnd(streamId: string): Promise<StreamEnd> {
+function waitForStreamEnd(runId: string): Promise<StreamEnd> {
   return new Promise((resolve) => {
-    streamWaiters.set(streamId, resolve);
+    streamWaiters.set(runId, resolve);
   });
 }
 
@@ -123,109 +119,201 @@ function ensureAiListeners(set: ChatSet) {
   if (!api?.onAiToken) return;
   aiListenersBound = true;
 
-  api.onAiToken(({ streamId, text }) => {
-    if (streamId !== currentStreamId) return;
-    if (reasoningOpen) {
-      reasoningOpen = false;
-      appendTokenToLastAssistant(set, '</think>');
-    }
-    appendTokenToLastAssistant(set, text);
+  api.onAiToken((e) => {
+    loggerService.debug('ai:token', {
+      runId: e.runId,
+      parentRunId: e.parentRunId,
+      parentToolCallId: e.parentToolCallId,
+      chars: e.text.length,
+    });
+    if (!currentRunId) return;
+    if (e.runId !== currentRunId && e.parentRunId !== currentRunId) return;
+    const ev: AiStreamEvent = { kind: 'token', e };
+    set((cur) => ({ messages: applyAiEvent(cur.messages, currentRunId!, ev) }));
   });
 
-  api.onAiReasoning(({ streamId, text }) => {
-    if (streamId !== currentStreamId) return;
-    if (!reasoningOpen) {
-      reasoningOpen = true;
-      appendTokenToLastAssistant(set, '<think>');
-    }
-    appendTokenToLastAssistant(set, text);
+  api.onAiReasoning((e) => {
+    loggerService.debug('ai:reasoning', {
+      runId: e.runId,
+      parentRunId: e.parentRunId,
+      chars: e.text.length,
+    });
+    if (!currentRunId) return;
+    if (e.runId !== currentRunId && e.parentRunId !== currentRunId) return;
+    const ev: AiStreamEvent = { kind: 'reasoning', e };
+    set((cur) => ({ messages: applyAiEvent(cur.messages, currentRunId!, ev) }));
   });
 
-  api.onAiSource(({ streamId, source }) => {
-    if (streamId !== currentStreamId) return;
-    attachSourcesToLastAssistant(set, [source]);
+  api.onAiSource((e) => {
+    if (e.parentRunId !== null) return;
+    if (e.runId !== currentRunId) return;
+    attachSourcesToLastAssistant(set, [e.source]);
   });
 
-  api.onAiDone(({ streamId, reason }) => {
-    if (streamId !== currentStreamId) return;
-    if (reasoningOpen) {
-      reasoningOpen = false;
-      appendTokenToLastAssistant(set, '</think>');
+  api.onAiDone((e) => {
+    loggerService.debug('ai:done', {
+      runId: e.runId,
+      parentRunId: e.parentRunId,
+      reason: e.reason,
+    });
+    if (e.parentRunId !== null) {
+      if (currentRunId) {
+        const ev: AiStreamEvent = { kind: 'done', e };
+        set((cur) => ({ messages: applyAiEvent(cur.messages, currentRunId!, ev) }));
+      }
+      return;
     }
-    finishStreamWaiter(streamId, { kind: reason });
+    if (e.runId === currentRunId) {
+      const ev: AiStreamEvent = { kind: 'done', e };
+      set((cur) => ({ messages: applyAiEvent(cur.messages, currentRunId!, ev) }));
+    }
+    finishStreamWaiter(e.runId, { kind: e.reason });
   });
 
-  api.onAiError(({ streamId, message }) => {
-    if (streamId !== currentStreamId) return;
-    if (reasoningOpen) {
-      reasoningOpen = false;
-      appendTokenToLastAssistant(set, '</think>');
+  api.onAiError((e) => {
+    loggerService.debug('ai:error', {
+      runId: e.runId,
+      parentRunId: e.parentRunId,
+      message: e.message,
+    });
+    if (e.parentRunId !== null) {
+      if (currentRunId) {
+        const ev: AiStreamEvent = { kind: 'error', e };
+        set((cur) => ({ messages: applyAiEvent(cur.messages, currentRunId!, ev) }));
+      }
+      return;
     }
-    finishStreamWaiter(streamId, { kind: 'error', message });
+    if (e.runId === currentRunId) {
+      const ev: AiStreamEvent = { kind: 'error', e };
+      set((cur) => ({ messages: applyAiEvent(cur.messages, currentRunId!, ev) }));
+    }
+    finishStreamWaiter(e.runId, { kind: 'error', message: e.message });
   });
+
+  api.onAiToolCall?.((e) => {
+    loggerService.debug('ai:tool-call', {
+      runId: e.runId,
+      parentRunId: e.parentRunId,
+      toolCallId: e.toolCallId,
+      toolName: e.toolName,
+    });
+    if (!currentRunId) return;
+    const ev: AiStreamEvent = { kind: 'tool-call', e };
+    set((cur) => ({ messages: applyAiEvent(cur.messages, currentRunId!, ev) }));
+  });
+
+  api.onAiApprovalRequest?.((e) => {
+    loggerService.debug('ai:approval-request', {
+      runId: e.runId,
+      requestId: e.requestId,
+      toolName: e.toolName,
+    });
+    if (!currentRunId) return;
+    const ev: AiStreamEvent = { kind: 'approval-request', e };
+    set((cur) => ({ messages: applyAiEvent(cur.messages, currentRunId!, ev) }));
+  });
+
+  api.onAiToolResult?.((e) => {
+    loggerService.debug('ai:tool-result', {
+      runId: e.runId,
+      parentRunId: e.parentRunId,
+      toolCallId: e.toolCallId,
+      isError: e.isError,
+    });
+    if (!currentRunId) return;
+    const ev: AiStreamEvent = { kind: 'tool-result', e };
+    set((cur) => ({ messages: applyAiEvent(cur.messages, currentRunId!, ev) }));
+  });
+}
+
+/** Supersede any in-flight request: its late events and its continuation are ignored. */
+function invalidateCurrentRequest(): void {
+  requestSeq++;
+  currentRunId = null;
 }
 
 async function executeStreamingRequest(
   res: Extract<AgentResolution, { ok: true }>,
   set: ChatSet,
   messages: Message[],
-  options: { onAbort?: 'append-system' | 'ignore' } = {}
+  options: { onAbort?: 'append-system' | 'ignore'; loopEnabled?: boolean } = {}
 ): Promise<void> {
-  const onAbort = options.onAbort ?? 'append-system';
+  const { onAbort = 'append-system', loopEnabled = false } = options;
   ensureAiListeners(set);
-  reasoningOpen = false;
+  invalidateCurrentRequest();
+  const seq = requestSeq;
+  const isCurrent = () => seq === requestSeq;
 
-  const result = await window.electronAPI.aiSend({
-    agentId: res.agent.id,
-    messages: messages.filter((m) => m.role !== 'error'),
-  });
-
-  if ('error' in result) {
-    pushErrorMessage(set, result.error.message);
-    return;
-  }
-
-  const endPromise = waitForStreamEnd(result.streamId);
-  currentStreamId = result.streamId;
-  set({ streamId: result.streamId });
-
-  const end = await endPromise;
-  currentStreamId = null;
-  set({ streamId: null });
-
-  if (end.kind === 'error') {
-    // The provider wording is the headline; extra lines go into the collapsible detail.
-    const [headline, ...rest] = end.message.split('\n');
-    const detail = rest.join('\n').trim();
-    set((cur) => {
-      const last = cur.messages.at(-1);
-      const placeholder = last?.role === 'assistant' && last?.content === '';
-      const base = placeholder ? cur.messages.slice(0, -1) : cur.messages;
-      return {
-        messages: [
-          ...base,
-          {
-            role: 'error',
-            content: headline.trim() || 'Failed to get response.',
-            detail: detail || undefined,
-          } as unknown as Message,
-        ],
-      };
+  try {
+    const result = await window.electronAPI.aiSend({
+      agentId: res.agent.id,
+      messages: messages.filter((m) => m.role !== 'error'),
+      loopEnabled,
     });
-    return;
-  }
 
-  if (end.kind === 'aborted' && onAbort === 'append-system') {
-    set((cur) => ({
-      messages: [...cur.messages, { role: 'system', content: 'Response is aborted.' } as Message],
-    }));
+    if (!isCurrent()) {
+      // A newer request (or a reset) took over while this one was starting; nobody listens.
+      if (!('error' in result)) void window.electronAPI.aiAbort?.(result.runId);
+      return;
+    }
+
+    if ('error' in result) {
+      pushErrorMessage(set, result.error.message);
+      return;
+    }
+
+    const endPromise = waitForStreamEnd(result.runId);
+    currentRunId = result.runId;
+    set({ runId: result.runId });
+
+    const end = await endPromise;
+    if (!isCurrent()) return;
+    currentRunId = null;
+    // Nothing on this turn can progress any more: a worker whose done was lost or arrives after
+    // the root's, or an approval left pending, must not spin forever.
+    set((cur) => ({ runId: null, messages: settleRunningParts(cur.messages) }));
+
+    if (end.kind === 'error') {
+      // The provider wording is the headline; extra lines go into the collapsible detail.
+      const [headline, ...rest] = end.message.split('\n');
+      const detail = rest.join('\n').trim();
+      set((cur) => {
+        const last = cur.messages.at(-1);
+        // Only drop a truly empty placeholder; a turn that delegated keeps its tool parts.
+        const placeholder =
+          last?.role === 'assistant' && last?.content === '' && !last.parts?.length;
+        const base = placeholder ? cur.messages.slice(0, -1) : cur.messages;
+        return {
+          messages: [
+            ...base,
+            {
+              role: 'error',
+              content: headline.trim() || 'Failed to get response.',
+              detail: detail || undefined,
+            } as unknown as Message,
+          ],
+        };
+      });
+      return;
+    }
+
+    if (end.kind === 'aborted' && onAbort === 'append-system') {
+      set((cur) => ({
+        messages: [...cur.messages, { role: 'system', content: 'Response is aborted.' } as Message],
+      }));
+    }
+  } finally {
+    if (isCurrent()) {
+      currentRunId = null;
+      set({ loading: false, runId: null });
+    }
   }
 }
 
 export function __resetChatStreamStateForTests(): void {
   aiListenersBound = false;
-  currentStreamId = null;
-  reasoningOpen = false;
+  currentRunId = null;
+  requestSeq = 0;
   streamWaiters.clear();
 }
 
@@ -238,7 +326,8 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
   reasoningEnabled: false,
   webSearchEnabled: false,
   activeAgentId: null,
-  streamId: null,
+  loopEnabled: false,
+  runId: null,
 
   setInput: (v) => set({ input: v }),
 
@@ -253,7 +342,12 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
   clearImages: () => set({ images: [] }),
   setAutoScroll: (v) => set({ autoScroll: v }),
 
-  setActiveAgent: (id) => set({ activeAgentId: id }),
+  setLoopEnabled: (v) => set({ loopEnabled: v }),
+
+  setActiveAgent: (id) => {
+    const agent = useAgentsStore.getState().agents.find((a) => a.id === id);
+    set({ activeAgentId: id, loopEnabled: agent?.isBuiltin ?? false });
+  },
 
   setReasoning: (v) => {
     set({ reasoningEnabled: v });
@@ -274,6 +368,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       activeAgentId: builtinId,
       reasoningEnabled: agent?.reasoning ?? false,
       webSearchEnabled: agent?.webSearch ?? false,
+      loopEnabled: agent?.isBuiltin ?? false,
     });
 
     window.electronAPI?.chat?.onResetWithSeed?.((seed) => {
@@ -286,22 +381,22 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
   },
 
   abort: () => {
-    const id = get().streamId;
+    const id = get().runId;
     if (id) void window.electronAPI?.aiAbort?.(id);
-    set({ loading: false, streamId: null });
+    set({ loading: false, runId: null });
   },
 
   send: async () => {
-    const s = get();
-    if (s.loading) return;
-    const trimmed = s.input.trim();
-    if (!trimmed && s.images.length === 0) return;
+    const state = get();
+    if (state.loading) return;
+    const trimmed = state.input.trim();
+    if (!trimmed && state.images.length === 0) return;
 
     let content: string | ContentPart[];
-    if (s.images.length > 0) {
+    if (state.images.length > 0) {
       const parts: ContentPart[] = [];
       if (trimmed) parts.push({ type: 'text', text: trimmed });
-      for (const img of s.images) {
+      for (const img of state.images) {
         parts.push({ type: 'image', data: img.data, mimeType: img.mimeType });
       }
       content = parts;
@@ -310,9 +405,9 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     }
 
     const userMsg: Message = { role: 'user', content };
-    const next = [...s.messages, userMsg];
+    const next = [...state.messages, userMsg];
 
-    const res = resolveActiveAgent(s.activeAgentId);
+    const res = resolveActiveAgent(state.activeAgentId);
     if (res.ok === false) {
       set({ messages: next, input: '', images: [] });
       pushErrorMessage(set, agentErrorMessage(res));
@@ -320,7 +415,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     }
 
     const seeded =
-      res.agent.instructions.trim().length > 0 && s.messages.length === 0
+      res.agent.instructions.trim().length > 0 && state.messages.length === 0
         ? [{ role: 'system', content: res.agent.instructions } as Message, ...next]
         : next;
 
@@ -331,16 +426,18 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       loading: true,
     });
 
-    try {
-      await executeStreamingRequest(res, set, seeded, { onAbort: 'append-system' });
-    } finally {
-      set({ loading: false, streamId: null });
-      currentStreamId = null;
-    }
+    // executeStreamingRequest clears loading/runId itself, but only while it is still the
+    // current request, so a superseded run never resets state that belongs to a newer one.
+    await executeStreamingRequest(res, set, seeded, {
+      onAbort: 'append-system',
+      loopEnabled: get().loopEnabled,
+    });
   },
 
   resetWithSeed: async (seed) => {
     get().abort();
+    // The aborted run's late events and continuation must not touch the reset chat.
+    invalidateCurrentRequest();
     const agentId = seed?.agentId ?? get().activeAgentId ?? null;
     set({ messages: [], input: '', images: [], loading: false, activeAgentId: agentId });
 
@@ -348,6 +445,7 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
     set({
       reasoningEnabled: agent?.reasoning ?? false,
       webSearchEnabled: agent?.webSearch ?? false,
+      loopEnabled: agent?.isBuiltin ?? false,
     });
 
     if (!seed?.text) return;
@@ -369,11 +467,9 @@ export const useChatStore = create<ChatStoreState>((set, get) => ({
       messages: [...seeded, { role: 'assistant', content: '' } as Message],
     });
 
-    try {
-      await executeStreamingRequest(res, set, seeded, { onAbort: 'ignore' });
-    } finally {
-      set({ loading: false, streamId: null });
-      currentStreamId = null;
-    }
+    await executeStreamingRequest(res, set, seeded, {
+      onAbort: 'ignore',
+      loopEnabled: get().loopEnabled,
+    });
   },
 }));
