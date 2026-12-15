@@ -1,5 +1,5 @@
-import { useCallback, useState } from 'react';
-import { useNavigate } from 'react-router';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router';
 import {
   Divider,
   Input,
@@ -31,6 +31,10 @@ interface AgentEditorProps {
   agent: AgentDTO;
 }
 
+export interface AgentEditorLocationState {
+  focusName?: boolean;
+}
+
 function selectionToId(keys: 'all' | Set<React.Key>): number | null {
   if (keys === 'all' || keys.size === 0) return null;
   return Number(Array.from(keys)[0]);
@@ -54,6 +58,7 @@ function agentToFormValues(agent: AgentDTO): AgentFormValues {
 function AgentEditor({ agent }: AgentEditorProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const location = useLocation();
   const providers = useProvidersStore((s) => s.providers);
   const updateAgent = useAgentsStore((s) => s.updateAgent);
   const deleteAgent = useAgentsStore((s) => s.deleteAgent);
@@ -64,6 +69,8 @@ function AgentEditor({ agent }: AgentEditorProps) {
     onOpenChange: onDeleteOpenChange,
   } = useDisclosure();
 
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const focusName = (location.state as AgentEditorLocationState | null)?.focusName === true;
   const [formValues, setFormValues] = useState<AgentFormValues>(() => agentToFormValues(agent));
   const [touched, setTouched] = useState<Partial<Record<AgentFormField, boolean>>>({});
 
@@ -76,6 +83,12 @@ function AgentEditor({ agent }: AgentEditorProps) {
     providerId: touched.providerId ? validationErrors.providerId : undefined,
     modelId: touched.modelId ? validationErrors.modelId : undefined,
   };
+
+  useEffect(() => {
+    if (!focusName) return;
+    nameInputRef.current?.focus();
+    nameInputRef.current?.select();
+  }, [focusName]);
 
   const saveAgent = useCallback(
     (values: AgentFormValues) => {
@@ -126,6 +139,7 @@ function AgentEditor({ agent }: AgentEditorProps) {
         onSubmit={(event) => event.preventDefault()}
       >
         <Input
+          ref={nameInputRef}
           name="name"
           label={t('settings.agents.name')}
           isRequired
