@@ -1,4 +1,4 @@
-import { useCallback, useState, type FormEvent } from 'react';
+import { useCallback, useState } from 'react';
 import { useNavigate } from 'react-router';
 import {
   Divider,
@@ -15,12 +15,12 @@ import { useTranslation } from 'react-i18next';
 import AppModal from '@/components/AppModal';
 import AgentEditorHeader from './AgentEditorHeader';
 import BooleanInput from '@/components/BooleanInput';
+import { useAutosave } from '@/hooks/useAutosave';
 import { useAgentsStore } from '@/stores/useAgentsStore';
 import { useProvidersStore } from '@/stores/useProvidersStore';
 import type { AgentDTO } from '@/types/agent-dto';
 import {
-  agentFormIsDirty,
-  agentFormToPatch,
+  agentAutosavePatch,
   validateAgentForm,
   type AgentFormErrors,
   type AgentFormField,
@@ -65,54 +65,49 @@ function AgentEditor({ agent }: AgentEditorProps) {
   } = useDisclosure();
 
   const [formValues, setFormValues] = useState<AgentFormValues>(() => agentToFormValues(agent));
-  const [errors, setErrors] = useState<AgentFormErrors>({});
+  const [touched, setTouched] = useState<Partial<Record<AgentFormField, boolean>>>({});
 
   const models = providers.find((p) => p.id === formValues.providerId)?.models ?? [];
-  const modelIds = models.map((model) => model.id);
+  const validationErrors = validateAgentForm(formValues, t, {
+    modelIds: models.map((model) => model.id),
+  });
+  const errors: AgentFormErrors = {
+    name: touched.name ? validationErrors.name : undefined,
+    providerId: touched.providerId ? validationErrors.providerId : undefined,
+    modelId: touched.modelId ? validationErrors.modelId : undefined,
+  };
 
-  const submitForm = useCallback(() => {
-    const nextErrors = validateAgentForm(formValues, t, { modelIds });
-    setErrors(nextErrors);
-    if (Object.keys(nextErrors).length > 0) return;
-    if (!agentFormIsDirty(formValues, agent)) return;
-
-    void (async () => {
-      try {
-        await updateAgent(agent.id, agentFormToPatch(formValues));
-        addToast({
-          title: t('settings.agents.saved'),
-          color: 'success',
-          timeout: 1000,
-        });
-      } catch {
+  const saveAgent = useCallback(
+    (values: AgentFormValues) => {
+      const valueModels = providers.find((p) => p.id === values.providerId)?.models ?? [];
+      const valueErrors = validateAgentForm(values, t, {
+        modelIds: valueModels.map((model) => model.id),
+      });
+      const patch = agentAutosavePatch(values, agent, valueErrors);
+      if (!patch) return;
+      updateAgent(agent.id, patch).catch(() => {
         addToast({
           title: t('settings.agents.saveFailed'),
           color: 'danger',
           timeout: 3000,
         });
-      }
-    })();
-  }, [agent, formValues, modelIds, t, updateAgent]);
+      });
+    },
+    [agent, providers, t, updateAgent]
+  );
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    submitForm();
-  };
+  const { cancel: cancelAutosave } = useAutosave(formValues, saveAgent);
 
   const patchField = <K extends keyof AgentFormValues>(field: K, value: AgentFormValues[K]) => {
     setFormValues((prev) => ({ ...prev, [field]: value }));
   };
 
-  const clearError = (field: AgentFormField) => {
-    setErrors((prev) => {
-      if (!prev[field]) return prev;
-      const next = { ...prev };
-      delete next[field];
-      return next;
-    });
+  const touch = (...fields: AgentFormField[]) => {
+    setTouched((prev) => ({ ...prev, ...Object.fromEntries(fields.map((f) => [f, true])) }));
   };
 
   const handleDeleteConfirm = async () => {
+    cancelAutosave();
     await deleteAgent(agent.id);
     onDeleteClose();
     const remaining = useAgentsStore.getState().agents;
@@ -122,10 +117,14 @@ function AgentEditor({ agent }: AgentEditorProps) {
   return (
     <div className="flex flex-col pb-6">
       <div className="sticky top-0 z-30 -mx-3 bg-background px-3 pt-0">
-        <AgentEditorHeader title={formValues.name} onSave={submitForm} onDelete={onDeleteOpen} />
+        <AgentEditorHeader title={formValues.name} onDelete={onDeleteOpen} />
         <Divider className="my-4" />
       </div>
-      <form className="relative z-0 flex flex-col gap-5" noValidate onSubmit={handleSubmit}>
+      <form
+        className="relative z-0 flex flex-col gap-5"
+        noValidate
+        onSubmit={(event) => event.preventDefault()}
+      >
         <Input
           name="name"
           label={t('settings.agents.name')}
@@ -133,7 +132,7 @@ function AgentEditor({ agent }: AgentEditorProps) {
           value={formValues.name}
           onValueChange={(value) => {
             patchField('name', value);
-            clearError('name');
+            touch('name');
           }}
           isInvalid={!!errors.name}
           errorMessage={errors.name}
@@ -160,8 +159,7 @@ function AgentEditor({ agent }: AgentEditorProps) {
           onSelectionChange={(keys) => {
             patchField('providerId', selectionToId(keys));
             patchField('modelId', null);
-            clearError('providerId');
-            clearError('modelId');
+            touch('providerId', 'modelId');
           }}
           isInvalid={!!errors.providerId}
           errorMessage={errors.providerId}
@@ -185,7 +183,7 @@ function AgentEditor({ agent }: AgentEditorProps) {
           selectedKeys={formValues.modelId != null ? [String(formValues.modelId)] : []}
           onSelectionChange={(keys) => {
             patchField('modelId', selectionToId(keys));
-            clearError('modelId');
+            touch('modelId');
           }}
           isInvalid={!!errors.modelId}
           errorMessage={errors.modelId}

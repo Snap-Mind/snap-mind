@@ -1,4 +1,4 @@
-import type { AgentDTO } from '@/types/agent-dto';
+import type { AgentDTO, UpdateAgentPatch } from '@/types/agent-dto';
 
 export type AgentFormField = 'name' | 'providerId' | 'modelId';
 
@@ -62,71 +62,35 @@ export function validateDefaultAgentForm(
   return errors;
 }
 
-function agentParamsMatch(values: AgentFormValues, agent: AgentDTO): boolean {
-  return (
-    values.maxTokens === (agent.maxTokens ?? 2048) &&
-    values.temperature === (agent.temperature ?? 0.7) &&
-    values.topP === (agent.topP ?? 0.95) &&
-    values.reasoning === (agent.reasoning ?? false) &&
-    values.webSearch === (agent.webSearch ?? false)
-  );
-}
+/**
+ * Returns the changed fields that pass validation, or null when nothing can be saved.
+ * Provider and model are saved together so the agent never points at a model of another provider.
+ */
+export function agentAutosavePatch(
+  values: AgentFormValues,
+  agent: AgentDTO,
+  errors: AgentFormErrors
+): UpdateAgentPatch | null {
+  const patch: UpdateAgentPatch = {};
+  const name = values.name.trim();
+  const description = values.description.trim() || null;
 
-export function agentFormIsDirty(values: AgentFormValues, agent: AgentDTO): boolean {
-  return (
-    values.name.trim() !== agent.name ||
-    (values.description.trim() || null) !== (agent.description ?? null) ||
-    values.instructions !== agent.instructions ||
-    values.providerId !== agent.providerId ||
-    values.modelId !== agent.modelId ||
-    !agentParamsMatch(values, agent)
-  );
-}
+  if (!errors.name && name !== agent.name) patch.name = name;
+  if (description !== (agent.description ?? null)) patch.description = description;
+  if (values.instructions !== agent.instructions) patch.instructions = values.instructions;
+  if (
+    !errors.providerId &&
+    !errors.modelId &&
+    (values.providerId !== agent.providerId || values.modelId !== agent.modelId)
+  ) {
+    patch.providerId = values.providerId;
+    patch.modelId = values.modelId;
+  }
+  if (values.maxTokens !== (agent.maxTokens ?? 2048)) patch.maxTokens = values.maxTokens;
+  if (values.temperature !== (agent.temperature ?? 0.7)) patch.temperature = values.temperature;
+  if (values.topP !== (agent.topP ?? 0.95)) patch.topP = values.topP;
+  if (values.reasoning !== (agent.reasoning ?? false)) patch.reasoning = values.reasoning;
+  if (values.webSearch !== (agent.webSearch ?? false)) patch.webSearch = values.webSearch;
 
-export function defaultAgentFormIsDirty(
-  values: Omit<AgentFormValues, 'name' | 'description' | 'instructions'>,
-  agent: AgentDTO
-): boolean {
-  return (
-    values.providerId !== agent.providerId ||
-    values.modelId !== agent.modelId ||
-    !agentParamsMatch(
-      {
-        name: agent.name,
-        description: agent.description ?? '',
-        instructions: agent.instructions,
-        ...values,
-      },
-      agent
-    )
-  );
-}
-
-export function agentFormToPatch(values: AgentFormValues) {
-  return {
-    name: values.name.trim(),
-    description: values.description.trim() || null,
-    instructions: values.instructions,
-    providerId: values.providerId,
-    modelId: values.modelId,
-    maxTokens: values.maxTokens,
-    temperature: values.temperature,
-    topP: values.topP,
-    reasoning: values.reasoning,
-    webSearch: values.webSearch,
-  };
-}
-
-export function defaultAgentFormToPatch(
-  values: Omit<AgentFormValues, 'name' | 'description' | 'instructions'>
-) {
-  return {
-    providerId: values.providerId,
-    modelId: values.modelId,
-    maxTokens: values.maxTokens,
-    temperature: values.temperature,
-    topP: values.topP,
-    reasoning: values.reasoning,
-    webSearch: values.webSearch,
-  };
+  return Object.keys(patch).length > 0 ? patch : null;
 }

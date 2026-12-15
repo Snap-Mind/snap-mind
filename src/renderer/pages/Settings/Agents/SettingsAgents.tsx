@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import Icon from '@/components/Icon';
 import SettingsSplitLayout from '../SettingsSplitLayout';
 import { useAgentsStore } from '@/stores/useAgentsStore';
-import AgentEditor from './AgentEditor';
+import AgentEditor, { type AgentEditorLocationState } from './AgentEditor';
 import DefaultAgentEditor from './DefaultAgentEditor';
 
 function AgentEditorRoute() {
@@ -27,7 +27,8 @@ function SettingsAgents() {
 
   const handleCreate = async () => {
     const created = await createAgent({ name: t('settings.agents.newAgentName') });
-    navigate(`/settings/agents/${created.id}`);
+    const state: AgentEditorLocationState = { focusName: true };
+    navigate(`/settings/agents/${created.id}`, { state });
   };
 
   return (

@@ -2,8 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { AgentDTO } from '@/types/agent-dto';
 import {
-  agentFormIsDirty,
-  defaultAgentFormIsDirty,
+  agentAutosavePatch,
   validateAgentForm,
   validateDefaultAgentForm,
   type AgentFormValues,
@@ -73,22 +72,36 @@ describe('validateDefaultAgentForm', () => {
   });
 });
 
-describe('agentFormIsDirty', () => {
-  it('returns false when values match the saved agent', () => {
-    expect(agentFormIsDirty(baseValues, baseAgent)).toBe(false);
+describe('agentAutosavePatch', () => {
+  it('returns null when values match the saved agent', () => {
+    expect(agentAutosavePatch(baseValues, baseAgent, {})).toBeNull();
   });
 
-  it('returns true when a text field changed', () => {
-    expect(agentFormIsDirty({ ...baseValues, name: 'Renamed' }, baseAgent)).toBe(true);
+  it('returns only the changed fields', () => {
+    expect(
+      agentAutosavePatch({ ...baseValues, name: ' Renamed ', maxTokens: 4096 }, baseAgent, {})
+    ).toEqual({ name: 'Renamed', maxTokens: 4096 });
   });
 
-  it('returns true when a param changed', () => {
-    expect(agentFormIsDirty({ ...baseValues, maxTokens: 4096 }, baseAgent)).toBe(true);
+  it('skips an invalid name but keeps other changes', () => {
+    expect(
+      agentAutosavePatch({ ...baseValues, name: '', topP: 0.5 }, baseAgent, {
+        name: 'settings.agents.nameRequired',
+      })
+    ).toEqual({ topP: 0.5 });
   });
-});
 
-describe('defaultAgentFormIsDirty', () => {
-  it('returns true when provider changed', () => {
-    expect(defaultAgentFormIsDirty({ ...baseValues, providerId: 99 }, baseAgent)).toBe(true);
+  it('saves provider and model together', () => {
+    expect(
+      agentAutosavePatch({ ...baseValues, providerId: 9, modelId: 10 }, baseAgent, {})
+    ).toEqual({ providerId: 9, modelId: 10 });
+  });
+
+  it('skips provider when the model is invalid', () => {
+    expect(
+      agentAutosavePatch({ ...baseValues, providerId: 9, modelId: null }, baseAgent, {
+        modelId: 'settings.agents.modelRequired',
+      })
+    ).toBeNull();
   });
 });

@@ -1,15 +1,15 @@
-import { useCallback, useState, type FormEvent } from 'react';
+import { useCallback, useState } from 'react';
 import { Divider, Input, Select, SelectItem, Slider, Textarea, addToast } from '@heroui/react';
 import { useTranslation } from 'react-i18next';
 
 import AgentEditorHeader from './AgentEditorHeader';
 import BooleanInput from '@/components/BooleanInput';
+import { useAutosave } from '@/hooks/useAutosave';
 import { useAgentsStore } from '@/stores/useAgentsStore';
 import { useProvidersStore } from '@/stores/useProvidersStore';
 import type { AgentDTO } from '@/types/agent-dto';
 import {
-  defaultAgentFormIsDirty,
-  defaultAgentFormToPatch,
+  agentAutosavePatch,
   validateDefaultAgentForm,
   type AgentFormErrors,
   type AgentFormField,
@@ -46,10 +46,16 @@ function DefaultAgentEditor({ agent }: DefaultAgentEditorProps) {
   const [formValues, setFormValues] = useState<DefaultAgentFormValues>(() =>
     agentToDefaultFormValues(agent)
   );
-  const [errors, setErrors] = useState<AgentFormErrors>({});
+  const [touched, setTouched] = useState<Partial<Record<AgentFormField, boolean>>>({});
 
   const models = providers.find((p) => p.id === formValues.providerId)?.models ?? [];
-  const modelIds = models.map((model) => model.id);
+  const validationErrors = validateDefaultAgentForm(formValues, t, {
+    modelIds: models.map((model) => model.id),
+  });
+  const errors: AgentFormErrors = {
+    providerId: touched.providerId ? validationErrors.providerId : undefined,
+    modelId: touched.modelId ? validationErrors.modelId : undefined,
+  };
 
   const patchField = <K extends keyof DefaultAgentFormValues>(
     field: K,
@@ -58,51 +64,51 @@ function DefaultAgentEditor({ agent }: DefaultAgentEditorProps) {
     setFormValues((prev) => ({ ...prev, [field]: value }));
   };
 
-  const clearError = (field: AgentFormField) => {
-    setErrors((prev) => {
-      if (!prev[field]) return prev;
-      const next = { ...prev };
-      delete next[field];
-      return next;
-    });
+  const touch = (...fields: AgentFormField[]) => {
+    setTouched((prev) => ({ ...prev, ...Object.fromEntries(fields.map((f) => [f, true])) }));
   };
 
-  const submitForm = useCallback(() => {
-    const nextErrors = validateDefaultAgentForm(formValues, t, { modelIds });
-    setErrors(nextErrors);
-    if (Object.keys(nextErrors).length > 0) return;
-    if (!defaultAgentFormIsDirty(formValues, agent)) return;
-
-    void (async () => {
-      try {
-        await updateAgent(agent.id, defaultAgentFormToPatch(formValues));
-        addToast({
-          title: t('settings.agents.saved'),
-          color: 'success',
-          timeout: 1000,
-        });
-      } catch {
+  const saveAgent = useCallback(
+    (values: DefaultAgentFormValues) => {
+      const valueModels = providers.find((p) => p.id === values.providerId)?.models ?? [];
+      const valueErrors = validateDefaultAgentForm(values, t, {
+        modelIds: valueModels.map((model) => model.id),
+      });
+      const patch = agentAutosavePatch(
+        {
+          name: agent.name,
+          description: agent.description ?? '',
+          instructions: agent.instructions,
+          ...values,
+        },
+        agent,
+        valueErrors
+      );
+      if (!patch) return;
+      updateAgent(agent.id, patch).catch(() => {
         addToast({
           title: t('settings.agents.saveFailed'),
           color: 'danger',
           timeout: 3000,
         });
-      }
-    })();
-  }, [agent, formValues, modelIds, t, updateAgent]);
+      });
+    },
+    [agent, providers, t, updateAgent]
+  );
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    submitForm();
-  };
+  useAutosave(formValues, saveAgent);
 
   return (
     <div className="flex flex-col pb-6">
       <div className="sticky top-0 z-30 -mx-3 bg-background px-3 pt-0">
-        <AgentEditorHeader title={agent.name} onSave={submitForm} />
+        <AgentEditorHeader title={agent.name} />
         <Divider className="my-4" />
       </div>
-      <form className="relative z-0 flex flex-col gap-5" noValidate onSubmit={handleSubmit}>
+      <form
+        className="relative z-0 flex flex-col gap-5"
+        noValidate
+        onSubmit={(event) => event.preventDefault()}
+      >
         <Input
           label={t('settings.agents.name')}
           value={agent.name}
@@ -127,8 +133,7 @@ function DefaultAgentEditor({ agent }: DefaultAgentEditorProps) {
           onSelectionChange={(keys) => {
             patchField('providerId', selectionToId(keys));
             patchField('modelId', null);
-            clearError('providerId');
-            clearError('modelId');
+            touch('providerId', 'modelId');
           }}
           isInvalid={!!errors.providerId}
           errorMessage={errors.providerId}
@@ -151,7 +156,7 @@ function DefaultAgentEditor({ agent }: DefaultAgentEditorProps) {
           selectedKeys={formValues.modelId != null ? [String(formValues.modelId)] : []}
           onSelectionChange={(keys) => {
             patchField('modelId', selectionToId(keys));
-            clearError('modelId');
+            touch('modelId');
           }}
           isInvalid={!!errors.modelId}
           errorMessage={errors.modelId}
